@@ -100,9 +100,14 @@ function Invoke-CodexMode {
             & $safetyCheck
             $onActivation = {
                 Assert-SwitchPlanApplied $plan
-                $result.State = 'LaunchRequested'; $result.Stages.Add('LaunchRequested'); $result.LaunchRequested = $true
             }
             $observed = Invoke-DesktopLaunch $context $identity $LaunchTimeoutSeconds $onActivation
+            $result.ActivationAccepted = $true
+            $result.ActivationProcessId = $observed.ActivationProcessId
+            $result.ProcessVerification = 'Verified'
+            $result.LaunchRequested = $true
+            $result.Stages.Add('ActivationAccepted')
+            $result.Stages.Add('LaunchRequested')
             $result.State = 'LaunchVerified'; $result.Code = 'LaunchVerified'; $result.LaunchVerified = $true
             $result.Stages.Add('LaunchVerified')
             $result.Message = 'A process matching Desktop identity was observed. Verify provider/model in a new Desktop task; loaded configuration is not proven.'
@@ -119,8 +124,29 @@ function Invoke-CodexMode {
         if ($errorData['TransactionId']) { $result.TransactionId = [string]$errorData['TransactionId'] }
         if ($errorData['Rollback']) { $result.Rollback = [string]$errorData['Rollback'] }
         if ($errorData['Committed']) { $result.Committed = $true }
+        if ($errorData['ActivationAccepted']) {
+            $result.ActivationAccepted = $true
+            $result.LaunchRequested = $true
+            if (-not $result.Stages.Contains('ActivationAccepted')) { $result.Stages.Add('ActivationAccepted') }
+            if (-not $result.Stages.Contains('LaunchRequested')) { $result.Stages.Add('LaunchRequested') }
+        }
+        if ($errorData['ActivationProcessId']) { $result.ActivationProcessId = [int]$errorData['ActivationProcessId'] }
+        if ($errorData['ProcessVerification']) { $result.ProcessVerification = [string]$errorData['ProcessVerification'] }
         if ($result.Committed) {
             $result.Message += ' Configuration remains committed; no automatic rollback after commit.'
+            $contextVariable = Get-Variable -Name context -Scope Local -ErrorAction SilentlyContinue
+            $identityVariable = Get-Variable -Name identity -Scope Local -ErrorAction SilentlyContinue
+            if ($contextVariable -and $identityVariable) {
+                try {
+                    $observedState = if ($errorData['ObservedDesktopState']) { [string]$errorData['ObservedDesktopState'] } else { 'Unknown' }
+                    $observedReliable = if ($null -ne $errorData['ObservedDesktopReliable']) { [bool]$errorData['ObservedDesktopReliable'] } else { $false }
+                    $result.Diagnostics = Get-ModeDiagnostic $context $identity ([pscustomobject]@{
+                        State = $observedState; Reliable = $observedReliable; ProcessIds = @(); TaskActivity = 'Unknown'
+                    })
+                } catch {
+                    Write-Verbose 'Diagnostic refresh failed; the classified result and committed files are unchanged.'
+                }
+            }
         }
         $result.Stages.Add('Failed')
     }

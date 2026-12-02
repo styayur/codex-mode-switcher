@@ -78,6 +78,13 @@ else {
         Write-Host "Desktop    : $($info.DesktopState) / $($info.Desktop.ActivationMethod)"
         Write-Host "Recovery   : $($info.RecoveryStatus)"
     }
+    $activation = if ($result.ActivationAccepted) {
+        if ($result.ActivationProcessId) { "accepted pid=$($result.ActivationProcessId)" } else { 'accepted' }
+    } else { 'not accepted' }
+    Write-Host "Commit     : $(if ($result.Committed) { 'committed' } else { 'not committed' })"
+    Write-Host "Activation : $activation"
+    Write-Host "Identity   : $($result.ProcessVerification)"
+    Write-Host "Provider   : $($result.ProviderLoaded)"
     Write-Host "[$($result.State)] $($result.Message)"
     if ($result.TransactionId) { Write-Host "Transaction: $($result.TransactionId) / rollback: $($result.Rollback)" }
 }

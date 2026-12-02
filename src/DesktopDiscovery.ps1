@@ -146,3 +146,32 @@ function Get-DesktopState($Identity) {
     } else { $state = 'Ready' }
     [pscustomobject]@{ State = $state; Reliable = $state -ne 'Unknown'; ProcessIds = @($matched | ForEach-Object { $_.ProcessId }); TaskActivity = 'Unknown' }
 }
+
+function Get-ActivationProcessEvidence([int]$ProcessId, $Identity) {
+    # The activation PID is only a hint. A path match can prove identity; a name, an
+    # exited PID, or a broker PID never does. This function does not stop any process.
+    if ($ProcessId -le 0) {
+        return [pscustomobject]@{ State = 'Absent'; Reliable = $false; Reason = 'NoActivationPid'; ProcessId = $ProcessId }
+    }
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    try {
+        $process = @(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ProcessId" -Property ProcessId,Name,ExecutablePath,SessionId -ErrorAction Stop)
+    } catch {
+        return [pscustomobject]@{ State = 'Unknown'; Reliable = $false; Reason = 'ActivationPidQueryFailed'; ProcessId = $ProcessId }
+    }
+    if ($process.Count -ne 1) {
+        return [pscustomobject]@{ State = 'Exited'; Reliable = $true; Reason = 'ActivationPidExited'; ProcessId = $ProcessId }
+    }
+    $item = $process[0]
+    if ($item.SessionId -ne $session) {
+        return [pscustomobject]@{ State = 'Mismatch'; Reliable = $true; Reason = 'ActivationPidWrongSession'; ProcessId = $ProcessId }
+    }
+    $known = @($Identity.AllExecutablePaths | Where-Object { $_ })
+    if ($item.ExecutablePath -and ($known -icontains $item.ExecutablePath)) {
+        return [pscustomobject]@{ State = 'Matched'; Reliable = $true; Reason = 'ActivationPidIdentityMatched'; ProcessId = $ProcessId }
+    }
+    if (-not $item.ExecutablePath) {
+        return [pscustomobject]@{ State = 'Unknown'; Reliable = $false; Reason = 'ActivationPidPathUnavailable'; ProcessId = $ProcessId }
+    }
+    return [pscustomobject]@{ State = 'Mismatch'; Reliable = $true; Reason = 'ActivationPidIdentityMismatch'; ProcessId = $ProcessId }
+}

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Desktop launch no longer treats one transient `Unknown` process snapshot as `LaunchUnknown`.
+  Identity checks retry until the bounded launch timeout. The Windows activation PID is retained
+  and can verify a path-matched process, but an exited, broker, or mismatched PID is not trusted
+  by itself and no running process is stopped.
+- A launch-verification failure after commit refreshes diagnostics from the committed configuration.
+  Commit, activation, process identity, and provider-loading stay separate. Provider loading remains
+  `NotVerified`. Configuration is not rolled back.
+
+v0.2.3 is not tagged. Native MSIX provider-switch acceptance against a live Desktop session is still
+outstanding, and this change does not terminate a running Codex task to manufacture that evidence.
+
 ## [0.2.2] - 2026-10-19
 
 ### Fixed

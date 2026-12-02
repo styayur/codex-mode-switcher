@@ -35,6 +35,9 @@ Describe 'Desktop Controller and transaction boundaries' {
                 Reliable = $true; ProcessIds = @(); TaskActivity = 'Unknown' }
         }
         Mock Request-DesktopActivation -ModuleName CodexMode { $script:Activated = $true; return 777 }
+        Mock Get-ActivationProcessEvidence -ModuleName CodexMode {
+            [pscustomobject]@{ State = 'Exited'; Reliable = $true; Reason = 'ActivationPidExited'; ProcessId = 777 }
+        }
         Mock Test-InteractiveConsole -ModuleName CodexMode { $true }
         Mock Confirm-DesktopTasksStopped -ModuleName CodexMode { $true }
     }
@@ -288,6 +291,116 @@ Describe 'Desktop Controller and transaction boundaries' {
         [IO.File]::WriteAllText($script:Config, "MODEL = 'case-sensitive-unrelated'`n" + $script:Fixture)
         (Invoke-CodexMode GPT).Committed | Should -BeTrue
         [IO.File]::ReadAllText($script:Config) | Should -Match "MODEL = 'case-sensitive-unrelated'"
+    }
+    It 'retries a transient Unknown identity and keeps the activation PID' {
+        $script:Phase = 'before'
+        $script:Unknowns = 0
+        Mock Get-DesktopState -ModuleName CodexMode {
+            if ($script:Phase -eq 'before') {
+                return [pscustomobject]@{ State = 'Ready'; Reliable = $true; ProcessIds = @(); TaskActivity = 'Unknown' }
+            }
+            $script:Unknowns++
+            if ($script:Unknowns -lt 3) {
+                return [pscustomobject]@{ State = 'Unknown'; Reliable = $false; ProcessIds = @(); TaskActivity = 'Unknown' }
+            }
+            return [pscustomobject]@{ State = 'Running'; Reliable = $true; ProcessIds = @(4242); TaskActivity = 'Unknown' }
+        }
+        Mock Request-DesktopActivation -ModuleName CodexMode { $script:Phase = 'after'; return 4242 }
+        $result = Invoke-CodexMode GPT -Launch -TasksStopped -NonInteractive
+        $result.Code | Should -Be 'LaunchVerified'
+        $result.ActivationAccepted | Should -BeTrue
+        $result.ActivationProcessId | Should -Be 4242
+        $result.ProcessVerification | Should -Be 'Verified'
+        $result.ProviderLoaded | Should -Be 'NotVerified'
+        $script:Unknowns | Should -BeGreaterThan 1
+    }
+    It 'accepts Ready then Unknown then Running without LaunchUnknown' {
+        $script:Phase = 'before'
+        $script:Observations = @('Unknown', 'Unknown', 'Running')
+        Mock Get-DesktopState -ModuleName CodexMode {
+            if ($script:Phase -eq 'before') {
+                return [pscustomobject]@{ State = 'Ready'; Reliable = $true; ProcessIds = @(); TaskActivity = 'Unknown' }
+            }
+            $next = $script:Observations[0]
+            if ($script:Observations.Count -gt 1) { $script:Observations = @($script:Observations | Select-Object -Skip 1) }
+            return [pscustomobject]@{ State = $next; Reliable = ($next -ne 'Unknown'); ProcessIds = @(if ($next -eq 'Running') { 5150 }); TaskActivity = 'Unknown' }
+        }
+        Mock Request-DesktopActivation -ModuleName CodexMode { $script:Phase = 'after'; return 5150 }
+        (Invoke-CodexMode GPT -Launch -TasksStopped -NonInteractive).Code | Should -Be 'LaunchVerified'
+    }
+    It 'fails closed when identity stays Unknown for the whole timeout' {
+        $script:Phase = 'before'
+        Mock Get-DesktopState -ModuleName CodexMode {
+            $state = if ($script:Phase -eq 'before') { 'Ready' } else { 'Unknown' }
+            [pscustomobject]@{ State = $state; Reliable = ($state -ne 'Unknown'); ProcessIds = @(); TaskActivity = 'Unknown' }
+        }
+        Mock Request-DesktopActivation -ModuleName CodexMode { $script:Phase = 'after'; return 6161 }
+        $result = Invoke-CodexMode GPT -Launch -TasksStopped -NonInteractive -LaunchTimeoutSeconds 1
+        $result.Code | Should -Be 'LaunchUnknown'
+        $result.Committed | Should -BeTrue
+        $result.Rollback | Should -Be 'NotRequired'
+        $result.ActivationAccepted | Should -BeTrue
+        $result.ActivationProcessId | Should -Be 6161
+        $result.ProcessVerification | Should -Be 'Unverified'
+        $result.LaunchVerified | Should -BeFalse
+        [IO.File]::ReadAllText($script:Config) | Should -Match 'model_provider = "openai"'
+        $result.Diagnostics.Provider | Should -Be 'openai'
+    }
+    It 'treats an exited activation PID as a handoff and still verifies the replacement' {
+        $script:Phase = 'before'
+        $script:Polls = 0
+        Mock Get-ActivationProcessEvidence -ModuleName CodexMode {
+            [pscustomobject]@{ State = 'Exited'; Reliable = $true; Reason = 'ActivationPidExited'; ProcessId = 7171 }
+        }
+        Mock Get-DesktopState -ModuleName CodexMode {
+            if ($script:Phase -eq 'before') {
+                return [pscustomobject]@{ State = 'Ready'; Reliable = $true; ProcessIds = @(); TaskActivity = 'Unknown' }
+            }
+            $script:Polls++
+            $state = if ($script:Polls -lt 2) { 'Ready' } else { 'Running' }
+            [pscustomobject]@{ State = $state; Reliable = $true; ProcessIds = @(if ($state -eq 'Running') { 8181 }); TaskActivity = 'Unknown' }
+        }
+        Mock Request-DesktopActivation -ModuleName CodexMode { $script:Phase = 'after'; return 7171 }
+        $result = Invoke-CodexMode GPT -Launch -TasksStopped -NonInteractive
+        $result.Code | Should -Be 'LaunchVerified'
+        $result.ActivationProcessId | Should -Be 7171
+        $result.ProcessVerification | Should -Be 'Verified'
+    }
+    It 'does not trust an activation PID whose executable identity does not match' {
+        $script:Phase = 'before'
+        Mock Get-ActivationProcessEvidence -ModuleName CodexMode {
+            [pscustomobject]@{ State = 'Mismatch'; Reliable = $true; Reason = 'ActivationPidIdentityMismatch'; ProcessId = 9191 }
+        }
+        Mock Get-DesktopState -ModuleName CodexMode {
+            [pscustomobject]@{ State = 'Ready'; Reliable = $true; ProcessIds = @(); TaskActivity = 'Unknown' }
+        }
+        Mock Request-DesktopActivation -ModuleName CodexMode { $script:Phase = 'after'; return 9191 }
+        $result = Invoke-CodexMode GPT -Launch -TasksStopped -NonInteractive -LaunchTimeoutSeconds 1
+        $result.Code | Should -Be 'LaunchIdentityMismatch'
+        $result.Committed | Should -BeTrue
+        $result.Rollback | Should -Be 'NotRequired'
+        $result.ProcessVerification | Should -Be 'Mismatch'
+        $result.LaunchVerified | Should -BeFalse
+        [IO.File]::ReadAllText($script:Config) | Should -Match 'model_provider = "openai"'
+    }
+    It 'verifies a matched activation PID even while the broad snapshot is Unknown' {
+        $script:Phase = 'before'
+        Mock Get-DesktopState -ModuleName CodexMode {
+            $state = if ($script:Phase -eq 'before') { 'Ready' } else { 'Unknown' }
+            [pscustomobject]@{ State = $state; Reliable = ($state -eq 'Ready'); ProcessIds = @(); TaskActivity = 'Unknown' }
+        }
+        Mock Get-ActivationProcessEvidence -ModuleName CodexMode {
+            if ($script:Phase -eq 'before') {
+                return [pscustomobject]@{ State = 'Absent'; Reliable = $false; Reason = 'NoActivationPid'; ProcessId = 0 }
+            }
+            [pscustomobject]@{ State = 'Matched'; Reliable = $true; Reason = 'ActivationPidIdentityMatched'; ProcessId = 1010 }
+        }
+        Mock Request-DesktopActivation -ModuleName CodexMode { $script:Phase = 'after'; return 1010 }
+        $result = Invoke-CodexMode GPT -Launch -TasksStopped -NonInteractive
+        $result.Code | Should -Be 'LaunchVerified'
+        $result.ActivationProcessId | Should -Be 1010
+        $result.Diagnostics.Provider | Should -Be 'openai'
+        $result.Diagnostics.Model | Should -Not -Be 'custom-test'
     }
 }
 
