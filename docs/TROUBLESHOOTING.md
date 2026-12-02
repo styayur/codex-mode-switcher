@@ -18,7 +18,7 @@ attach configuration, backups, credentials or session data.
 | OverrideConflict | An active user-level profile may override the selection. Resolve it before launch; project/managed/environment overrides also need manual inspection. |
 | ConcurrentChange / LockBusy | Close configuration editors and wait for another controller invocation to finish. Do not delete locks or overwrite another writer's changes. |
 | RecoveryRequired | Inspect PendingTransactions and follow the interrupted transaction procedure below. |
-| LaunchFailed / LaunchTimeout / LaunchUnknown / LaunchRace | Check Committed. A committed switch is retained. Inspect Desktop and retry only after resolving task and application state. |
+| LaunchFailed / LaunchTimeout / LaunchUnknown / LaunchIdentityMismatch / LaunchRace | Check Committed. A committed switch is retained and is not rolled back. `Unknown` is retried until the launch timeout; a persistent unverified identity is `LaunchUnknown`, and a confirmed non-matching executable is `LaunchIdentityMismatch`. The tool does not stop Desktop. Activation, process identity, and provider loading are separate; provider loading stays unverified. |
 | ModuleMissing | The entry script was copied without `src/`. Download the complete release archive and run `install.ps1 -Action Install`. Do not replace only `codex-mode.ps1`. |
 | ReceiptMissing / FilesInvalid | The installed program files are incomplete or modified. Run `install.ps1 -Action Verify -Json`, then reinstall from a complete archive. Uninstall still removes a broken owned installation. |
 

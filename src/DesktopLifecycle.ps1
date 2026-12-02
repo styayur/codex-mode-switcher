@@ -56,16 +56,48 @@ function Invoke-DesktopLaunch($Context, $Identity, [int]$TimeoutSeconds, [script
     $before = Get-DesktopState $Identity
     if ($before.State -ne 'Ready') { Write-ModeFailure 'LaunchRace' 'Desktop state changed after commit. Configuration remains committed; no activation attempted.' }
     & $BeforeActivation
-    try { [void](Request-DesktopActivation $Context $Identity) }
+    $activationPid = 0
+    try {
+        $activated = Request-DesktopActivation $Context $Identity
+        if ($null -ne $activated) { $activationPid = [int]$activated }
+    }
     catch { Write-ModeFailure 'LaunchFailed' 'Windows activation failed. Configuration remains committed; private exception details are not logged.' }
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $last = $before
+    $mismatch = $false
     do {
-        $observed = Get-DesktopState $Identity
-        if ($observed.State -eq 'Running' -and $observed.Reliable) {
-            return $observed
+        $evidence = Get-ActivationProcessEvidence $activationPid $Identity
+        if ($evidence.State -eq 'Matched') {
+            return [pscustomobject]@{
+                State = 'Running'; Reliable = $true; ProcessIds = @($evidence.ProcessId); TaskActivity = 'Unknown'
+                ActivationProcessId = $activationPid; ProcessVerification = 'Verified'; VerificationReason = $evidence.Reason
+            }
         }
-        if ($observed.State -eq 'Unknown') { Write-ModeFailure 'LaunchUnknown' 'Activation was requested but Desktop identity could not be verified. Configuration remains committed.' }
+        if ($evidence.State -eq 'Mismatch') { $mismatch = $true }
+        $observed = Get-DesktopState $Identity
+        $last = $observed
+        if ($observed.State -eq 'Running' -and $observed.Reliable) {
+            return [pscustomobject]@{
+                State = 'Running'; Reliable = $true; ProcessIds = @($observed.ProcessIds); TaskActivity = 'Unknown'
+                ActivationProcessId = $activationPid; ProcessVerification = 'Verified'; VerificationReason = 'IdentitySnapshotMatched'
+            }
+        }
+        if ($timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) { break }
         Start-Sleep -Milliseconds 250
-    } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
-    Write-ModeFailure 'LaunchTimeout' 'Desktop process was not observed before the launch timeout. Configuration remains committed.'
+    } while ($true)
+    $verification = if ($last.State -eq 'Unknown') { 'Unverified' } elseif ($mismatch) { 'Mismatch' } else { 'Unverified' }
+    $detail = @{
+        ActivationAccepted = $true
+        ActivationProcessId = $activationPid
+        ProcessVerification = $verification
+        ObservedDesktopState = [string]$last.State
+        ObservedDesktopReliable = [bool]($last.State -ne 'Unknown')
+    }
+    if ($last.State -eq 'Unknown') {
+        Write-ModeFailure 'LaunchUnknown' 'Activation was accepted but Desktop identity stayed unverified until the timeout. Configuration remains committed.' $detail
+    }
+    if ($mismatch) {
+        Write-ModeFailure 'LaunchIdentityMismatch' 'Activation returned a process whose executable does not match Desktop, and no identity-matched process appeared. Configuration remains committed.' $detail
+    }
+    Write-ModeFailure 'LaunchTimeout' 'Desktop process was not observed before the launch timeout. Configuration remains committed.' $detail
 }

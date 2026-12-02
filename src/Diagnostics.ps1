@@ -56,6 +56,7 @@ function Get-ModeResult([string]$Action) {
         Version = $ModeVersion; Action = $Action; State = 'Ready'; Code = 'Ready'; Message = ''
         Changed = $false; Committed = $false; TransactionId = $null; Rollback = 'NotRequired'
         LaunchRequested = $false; LaunchVerified = $false; ProviderLoaded = 'NotVerified'
+        ActivationAccepted = $false; ActivationProcessId = $null; ProcessVerification = 'NotAttempted'
         DryRun = $false; CanProceed = $false; LegacyFlagsAccepted = $false
         Stages = [Collections.Generic.List[string]]::new(); Plan = $null; Diagnostics = $null
     }

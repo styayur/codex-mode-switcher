@@ -1,7 +1,10 @@
-function Write-ModeFailure([string]$Code, [string]$Message) {
+function Write-ModeFailure([string]$Code, [string]$Message, $Data) {
     $exception = [InvalidOperationException]::new($Message)
     $exception.Data['Code'] = $Code
     $exception.Data['SafeMessage'] = $Message
+    if ($null -ne $Data) {
+        foreach ($key in @($Data.Keys)) { $exception.Data[$key] = $Data[$key] }
+    }
     throw $exception
 }
 
