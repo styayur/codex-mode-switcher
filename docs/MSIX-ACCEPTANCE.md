@@ -11,14 +11,19 @@ must be `OpenAI.Codex_2p2nqsd0c76g0`.
 `scripts/Test-HostedMsix.ps1` requires the hosted-runner environment, a clean
 checkout, a positive interactive Windows session, the default user profile,
 and absent test configuration and auth files. It creates a synthetic loopback
-provider, exercises Init, GPT, and DeepSeek with real MSIX activation, verifies
-path, SID, session and creation time, then requests normal window closure and
-conditionally restores the fixture. The loopback helper records request shape
+provider, exercises Init followed by GPT, DeepSeek, and GPT with real MSIX activation, verifies
+path, SID, session and creation time, then waits for a window, requests the
+documented Quit shortcut in the owned foreground window, and requests normal
+window closure if still necessary. Normal-exit attempts retain their outcome
+and classified failure code before conditional fixture restoration.
+The loopback helper records request shape
 without headers or bodies. No inference task is submitted.
 
-The result retains `ProviderLoaded=NotVerified`, `EndToEnd=NotRun`,
-`MsixAcceptanceComplete=false`, and `ReleaseEligible=false`. Installation,
-configuration, activation, and restoration each have their own observations.
+The result retains `ProviderLoaded=NotVerified`, `ProviderInference=NotRun`,
+`MsixAcceptanceComplete=false`, and `ReleaseEligible=false`. A successful complete
+configuration lifecycle records `EndToEnd=RealMsixConfigurationRoundTripVerified`
+with an explicit scope. Installation, configuration, activation, normal exit,
+and restoration each have their own observations.
 Redirected console input is permitted for the noninteractive activation probe.
 The operator-driven provider round trip still requires an interactive console.
 The temporary workflow is evidence infrastructure and need not be merged.

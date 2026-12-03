@@ -13,19 +13,117 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Test-CodexModeSwitcher-MSIX.ps1')
 
-function Close-HostedTestDesktop($Module, $Context, $Identity) {
-    $processes = @(Get-CimInstance Win32_Process -Filter "SessionId=$($Context.SessionId)" |
-        Where-Object { $_.ExecutablePath -ieq $Identity.ExecutablePath })
-    foreach ($item in $processes) {
+function Get-HostedTestProcess($Context, $Identity, [datetime]$Started) {
+    foreach ($item in @(Get-CimInstance Win32_Process -Filter "SessionId=$($Context.SessionId)" |
+        Where-Object { $_.ExecutablePath -ieq $Identity.ExecutablePath })) {
         $owner = Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid
-        if ($owner.ReturnValue -ne 0 -or $owner.Sid -cne $Context.UserSid) { throw 'OwnedTestProcessRequired' }
+        if ($owner.ReturnValue -ne 0 -or $owner.Sid -cne $Context.UserSid -or
+            $item.SessionId -ne $Context.SessionId -or $null -eq $item.CreationDate -or
+            $item.CreationDate.ToUniversalTime() -lt $Started.ToUniversalTime().AddSeconds(-2)) {
+            throw 'OwnedTestProcessRequired'
+        }
         $process = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
-        if ($null -ne $process -and $process.MainWindowHandle -ne 0) {
-            # WM_CLOSE requests normal exit from this task-free disposable instance.
-            [void]$process.CloseMainWindow()
+        if ($null -ne $process) { $process }
+    }
+}
+
+function Get-HostedFailureCode($Record) {
+    foreach ($name in @('AcceptanceCode', 'Code')) {
+        $code = [string]$Record.Exception.Data[$name]
+        if ($code -cmatch '^[A-Za-z][A-Za-z0-9]+$') { return $code }
+    }
+    if ($Record.Exception.Message -cmatch '^[A-Za-z][A-Za-z0-9]+$') { return $Record.Exception.Message }
+    return 'HostedNativeOperationFailed'
+}
+
+function Close-HostedTestDesktop($Module, $Context, $Identity, [datetime]$Started, $Report) {
+    if (-not ('HostedMsix.WindowIdentity' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace HostedMsix {
+    public static class WindowIdentity {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct Rectangle { public int Left; public int Top; public int Right; public int Bottom; }
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rectangle rectangle);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        public static uint ForegroundProcessId() {
+            uint processId;
+            GetWindowThreadProcessId(GetForegroundWindow(), out processId);
+            return processId;
         }
     }
-    & $Module { param($DesktopIdentity) Wait-DesktopExit $DesktopIdentity 30 } $Identity | Out-Null
+}
+'@
+    }
+    $attempt = [ordered]@{
+        Started = [DateTimeOffset]::UtcNow.ToString('o')
+        WindowObserved = $false
+        WindowImage = $null
+        QuitRequested = $false
+        CloseRequested = $false
+        ExitVerified = $false
+        ProcessIds = @()
+        FailureCode = $null
+    }
+    $Report.NormalExitAttempts.Add($attempt)
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $processes = @(Get-HostedTestProcess $Context $Identity $Started)
+            $attempt.ProcessIds = @($processes.Id)
+            $windows = @($processes | Where-Object { $_.MainWindowHandle -ne 0 })
+            if (-not $processes.Count -or $windows.Count) { break }
+            Start-Sleep -Milliseconds 500
+        } while ($timer.Elapsed.TotalSeconds -lt 60)
+        $attempt.WindowObserved = $windows.Count -gt 0
+        if ($windows.Count) {
+            Add-Type -AssemblyName System.Drawing
+            $rectangle = [HostedMsix.WindowIdentity+Rectangle]::new()
+            if ([HostedMsix.WindowIdentity]::GetWindowRect($windows[0].MainWindowHandle, [ref]$rectangle)) {
+                $width = $rectangle.Right - $rectangle.Left
+                $height = $rectangle.Bottom - $rectangle.Top
+                if ($width -gt 0 -and $height -gt 0) {
+                    $imagePath = Join-Path $OutputDirectory ("desktop-window-{0}.png" -f $Report.NormalExitAttempts.Count)
+                    $bitmap = [Drawing.Bitmap]::new($width, $height)
+                    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+                    try {
+                        $graphics.CopyFromScreen($rectangle.Left, $rectangle.Top, 0, 0, $bitmap.Size)
+                        $bitmap.Save($imagePath, [Drawing.Imaging.ImageFormat]::Png)
+                        $attempt.WindowImage = Split-Path $imagePath -Leaf
+                    } finally { $graphics.Dispose(); $bitmap.Dispose() }
+                }
+            }
+        }
+        foreach ($process in $windows) {
+            # The documented Quit shortcut is sent only to the owned foreground
+            # window on this disposable runner. It never targets the host desktop.
+            $shell = New-Object -ComObject WScript.Shell
+            try {
+                if ($shell.AppActivate($process.Id)) {
+                    Start-Sleep -Milliseconds 300
+                    if ([HostedMsix.WindowIdentity]::ForegroundProcessId() -eq $process.Id) {
+                        $shell.SendKeys('^q')
+                        $attempt.QuitRequested = $true
+                    }
+                }
+            } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+        }
+        if ($attempt.QuitRequested) { Start-Sleep -Seconds 5 }
+        foreach ($process in @(Get-HostedTestProcess $Context $Identity $Started)) {
+            if ($process.MainWindowHandle -ne 0) {
+                $attempt.CloseRequested = $process.CloseMainWindow() -or $attempt.CloseRequested
+            }
+        }
+        & $Module { param($DesktopIdentity) Wait-DesktopExit $DesktopIdentity 45 } $Identity | Out-Null
+        $attempt.ExitVerified = $true
+    } catch {
+        $attempt.FailureCode = Get-HostedFailureCode $_
+        throw
+    } finally {
+        $attempt.Finished = [DateTimeOffset]::UtcNow.ToString('o')
+    }
 }
 
 $report = [ordered]@{
@@ -36,17 +134,22 @@ $report = [ordered]@{
     Started = [DateTimeOffset]::UtcNow.ToString('o')
     Result = 'Failed'
     EndToEnd = 'NotRun'
+    EndToEndScope = 'Official MSIX configuration, activation, process identity, normal exit, and restoration'
+    ProviderInference = 'NotRun'
     ProviderLoaded = 'NotVerified'
     MsixAcceptanceComplete = $false
     ReleaseEligible = $false
     RestoreStatus = 'NotRequired'
+    RealMsixRoundTripComplete = $false
     Steps = [Collections.Generic.List[object]]::new()
+    NormalExitAttempts = [Collections.Generic.List[object]]::new()
     Blockers = [Collections.Generic.List[string]]::new()
 }
 $module = $null
 $recovery = $null
 $identity = $null
 $server = $null
+$started = [datetime]::UtcNow
 try {
     if (-not $IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
         throw 'DisposableHostedRunnerRequired'
@@ -93,53 +196,70 @@ requires_openai_auth = false
     $recovery = New-MsixReceipt $module $context
     $report.RestoreStatus = 'Required'
     $report.RecoveryRunId = $recovery.Data.RunId
-    foreach ($mode in @('Init', 'GPT')) {
-        $result = Invoke-MsixMutation $module $recovery @{ Mode = $mode; NonInteractive = $true; DesktopAppId = $identity.Aumid }
-        [void](Add-MsixStep $report $mode $result)
-        if (-not $result.Committed -or $result.State -ceq 'Failed') { throw 'ConfigurationCommitFailed' }
+    $result = Invoke-MsixMutation $module $recovery @{ Mode = 'Init'; NonInteractive = $true; DesktopAppId = $identity.Aumid }
+    [void](Add-MsixStep $report 'Save synthetic provider' $result)
+    if (-not $result.Committed -or $result.State -ceq 'Failed') { throw 'ConfigurationCommitFailed' }
+    $report.EndToEnd = 'InProgress'
+    $report.Activations = [Collections.Generic.List[object]]::new()
+    $nativeModel = $null
+    foreach ($mode in @('GPT', 'DeepSeek', 'GPT')) {
+        $started = [datetime]::UtcNow
+        $result = Invoke-MsixMutation $module $recovery @{
+            Mode = $mode; DesktopAppId = $identity.Aumid; Launch = $true
+            TasksStopped = $true; NonInteractive = $true; LaunchTimeoutSeconds = 90
+        }
+        $step = Add-MsixStep $report "$mode real MSIX activation" $result
+        $step.IndependentProcessVerified = Test-MsixProcessIsolation $context $identity $started
+        $processes = @(Get-CimInstance Win32_Process -Filter "SessionId=$($context.SessionId)" |
+            Where-Object { $_.ExecutablePath -ieq $identity.ExecutablePath })
+        $activation = [ordered]@{
+            Mode = $mode
+            Started = $started.ToString('o')
+            Processes = @($processes | ForEach-Object {
+                $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid
+                [ordered]@{ ProcessId = $_.ProcessId; ExecutablePath = $_.ExecutablePath
+                    CreationDate = $_.CreationDate; SessionId = $_.SessionId; UserSid = $owner.Sid }
+            })
+        }
+        $report.Activations.Add($activation)
+        $readback = Invoke-MsixCandidate $module @{ Mode = 'Diagnose'; DesktopAppId = $identity.Aumid }
+        [void](Add-MsixStep $report "$mode readback after activation" $readback)
+        $expectedProvider = if ($mode -ceq 'GPT') { 'openai' } else { 'synthetic' }
+        $activation.ConfigurationDurable = $result.Committed -and
+            $readback.Diagnostics.Provider -ceq $expectedProvider -and $readback.Diagnostics.RecoveryStatus -ceq 'Clear'
+        if ($mode -ceq 'DeepSeek' -and $readback.Diagnostics.Model -cne 'synthetic-model') {
+            $activation.ConfigurationDurable = $false
+        }
+        if ($mode -ceq 'GPT') {
+            if ($null -ne $nativeModel -and $nativeModel -cne $readback.Diagnostics.Model) { throw 'NativeRoundTripMismatch' }
+            $nativeModel = $readback.Diagnostics.Model
+        }
+        if (-not $activation.ConfigurationDurable) { throw 'ConfigurationDurabilityFailed' }
+        if (-not $result.ActivationAccepted -or -not $result.LaunchVerified -or -not $step.IndependentProcessVerified) {
+            throw 'RealActivationNotVerified'
+        }
+        Close-HostedTestDesktop $module $context $identity $started $report
     }
-    $started = [datetime]::UtcNow
-    $result = Invoke-MsixMutation $module $recovery @{
-        Mode = 'DeepSeek'; DesktopAppId = $identity.Aumid; Launch = $true
-        TasksStopped = $true; NonInteractive = $true; LaunchTimeoutSeconds = 90
-    }
-    $step = Add-MsixStep $report 'Restore synthetic provider and activate MSIX' $result
-    $step.IndependentProcessVerified = Test-MsixProcessIsolation $context $identity $started
-    $processes = @(Get-CimInstance Win32_Process -Filter "SessionId=$($context.SessionId)" |
-        Where-Object { $_.ExecutablePath -ieq $identity.ExecutablePath })
-    $report.Processes = @($processes | ForEach-Object {
-        $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid
-        [ordered]@{ ProcessId = $_.ProcessId; ExecutablePath = $_.ExecutablePath
-            CreationDate = $_.CreationDate; SessionId = $_.SessionId; UserSid = $owner.Sid }
-    })
-    $readback = Invoke-MsixCandidate $module @{ Mode = 'Diagnose'; DesktopAppId = $identity.Aumid }
-    [void](Add-MsixStep $report 'Readback after activation' $readback)
-    $report.ConfigurationDurable = $result.Committed -and $readback.Diagnostics.Provider -ceq 'synthetic' -and
-        $readback.Diagnostics.Model -ceq 'synthetic-model' -and $readback.Diagnostics.RecoveryStatus -ceq 'Clear'
+    $report.ConfigurationDurable = $true
     $report.CredentialsPresentAfter = Test-Path -LiteralPath $authPath
-    if (-not $report.ConfigurationDurable) { throw 'ConfigurationDurabilityFailed' }
-    if (-not $result.ActivationAccepted -or -not $result.LaunchVerified -or -not $step.IndependentProcessVerified) {
-        throw 'RealActivationNotVerified'
-    }
-    # Allow the real UI to finish starting before requesting its normal close.
-    Start-Sleep -Seconds 10
-    Close-HostedTestDesktop $module $context $identity
     $report.RestoreStatus = Restore-MsixSelection $module $recovery $identity.Aumid
     $report.RestoredFixtureMatches = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash -ceq $fixtureHash
     if (-not $report.RestoredFixtureMatches) { throw 'RestorationHashMismatch' }
+    $report.RealMsixRoundTripComplete = $true
+    $report.EndToEnd = 'RealMsixConfigurationRoundTripVerified'
     $report.Result = 'ConfigurationActivationAndRestorationVerified'
 } catch {
     $report.ErrorType = $_.Exception.GetType().FullName
     $report.HResult = '0x{0:X8}' -f $_.Exception.HResult
-    $report.Blockers.Add($(if ($_.Exception.Message -cmatch '^[A-Za-z][A-Za-z0-9]+$') {
-        $_.Exception.Message
-    } else { 'HostedNativeOperationFailed' }))
+    $report.FailureLine = $_.InvocationInfo.ScriptLineNumber
+    $report.Blockers.Add((Get-HostedFailureCode $_))
+    if ($report.EndToEnd -ceq 'InProgress') { $report.EndToEnd = 'Incomplete' }
 } finally {
     if ($null -ne $recovery -and $report.RestoreStatus -cne 'Restored') {
         try {
-            Close-HostedTestDesktop $module $context $identity
+            Close-HostedTestDesktop $module $context $identity $started $report
             $report.RestoreStatus = Restore-MsixSelection $module $recovery $identity.Aumid
-        } catch { $report.Blockers.Add('NormalExitOrConditionalRestorePending') }
+        } catch { $report.Blockers.Add((Get-HostedFailureCode $_)) }
     }
     if ($null -ne $server -and -not $server.HasExited) {
         # Only this synthetic HTTP helper is stopped. Desktop is never force-killed.
@@ -150,4 +270,5 @@ requires_openai_auth = false
     $report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'native-msix.json') -Encoding utf8
     if ($null -ne $module) { Remove-Module $module }
 }
+$global:LASTEXITCODE = 0
 if ($report.Result -cne 'ConfigurationActivationAndRestorationVerified') { exit 2 }
