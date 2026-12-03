@@ -20,6 +20,11 @@ Process snapshots retry enumeration and owner-query races up to five times.
 Each completed snapshot requires the exact path, SID, session and creation time,
 including a native-process recheck for PID reuse. Persistent failures retain
 `ProcessEnumerationUnavailable` or `ProcessOwnerUnavailable` in the report.
+The custom-provider activation additionally injects two failed metadata
+observations before resuming native identity queries. The report labels this
+controlled fault injection separately from the ordinary MSIX round trip.
+Owned-window control labels and screenshots record the application state after
+a bounded startup wait. Credential-entry fields and credential values are excluded.
 The loopback helper records request shape
 without headers or bodies. No inference task is submitted.
 

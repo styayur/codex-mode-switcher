@@ -68,6 +68,59 @@ function Get-HostedFailureCode($Record) {
     return 'HostedNativeOperationFailed'
 }
 
+function Invoke-HostedUnknownRetry($Module, $Recovery, [hashtable]$Arguments, $Report) {
+    # Only metadata observations are fault-injected. Activation and the
+    # eventual process identity queries still call the unmodified native code.
+    & $Module {
+        $script:HostedOriginalActivation = ${function:Request-DesktopActivation}
+        $script:HostedOriginalEvidence = ${function:Get-ActivationProcessEvidence}
+        $script:HostedOriginalState = ${function:Get-DesktopState}
+        $script:HostedFaultActive = $false
+        $script:HostedEvidenceMisses = 0
+        $script:HostedStateMisses = 0
+        Set-Item Function:script:Request-DesktopActivation {
+            param($Context, $Identity)
+            $activationPid = & $script:HostedOriginalActivation $Context $Identity
+            $script:HostedFaultActive = $true
+            return $activationPid
+        }
+        Set-Item Function:script:Get-ActivationProcessEvidence {
+            param([int]$ProcessId, $Identity)
+            if ($script:HostedFaultActive -and $script:HostedEvidenceMisses -lt 2) {
+                $script:HostedEvidenceMisses++
+                return [pscustomobject]@{
+                    State = 'Unknown'; Reliable = $false; Reason = 'ControlledAcceptanceQueryFailure'; ProcessId = $ProcessId
+                }
+            }
+            & $script:HostedOriginalEvidence $ProcessId $Identity
+        }
+        Set-Item Function:script:Get-DesktopState {
+            param($Identity)
+            if ($script:HostedFaultActive -and $script:HostedStateMisses -lt 2) {
+                $script:HostedStateMisses++
+                return [pscustomobject]@{ State = 'Unknown'; Reliable = $false; ProcessIds = @(); TaskActivity = 'Unknown' }
+            }
+            & $script:HostedOriginalState $Identity
+        }
+    }
+    try {
+        Invoke-MsixMutation $Module $Recovery $Arguments
+    } finally {
+        $Report.ControlledUnknownRetry = & $Module {
+            Set-Item Function:script:Request-DesktopActivation $script:HostedOriginalActivation
+            Set-Item Function:script:Get-ActivationProcessEvidence $script:HostedOriginalEvidence
+            Set-Item Function:script:Get-DesktopState $script:HostedOriginalState
+            [ordered]@{
+                EvidenceType = 'ControlledMetadataFaultInjectionWithRealMsixActivation'
+                ActivationCalled = $script:HostedFaultActive
+                InjectedActivationQueryMisses = $script:HostedEvidenceMisses
+                InjectedStateMisses = $script:HostedStateMisses
+                NativeFunctionsRestored = $true
+            }
+        }
+    }
+}
+
 function Close-HostedTestDesktop($Module, $Context, $Identity, [datetime]$Started, $Report) {
     if (-not ('HostedMsix.WindowIdentity' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -93,6 +146,7 @@ namespace HostedMsix {
         Started = [DateTimeOffset]::UtcNow.ToString('o')
         WindowObserved = $false
         WindowImage = $null
+        WindowObservation = $null
         QuitRequested = $false
         CloseRequested = $false
         ExitVerified = $false
@@ -112,6 +166,10 @@ namespace HostedMsix {
         } while ($timer.Elapsed.TotalSeconds -lt 60)
         $attempt.WindowObserved = $windows.Count -gt 0
         if ($windows.Count) {
+            $observationPath = Join-Path $OutputDirectory ("desktop-ui-{0}.json" -f $Report.NormalExitAttempts.Count)
+            & powershell.exe -NoProfile -File (Join-Path $PSScriptRoot 'Get-HostedMsixWindow.ps1') `
+                -ProcessId $windows[0].Id -WindowHandle $windows[0].MainWindowHandle.ToInt64() -OutputPath $observationPath
+            $attempt.WindowObservation = Split-Path $observationPath -Leaf
             Add-Type -AssemblyName System.Drawing
             $rectangle = [HostedMsix.WindowIdentity+Rectangle]::new()
             if ([HostedMsix.WindowIdentity]::GetWindowRect($windows[0].MainWindowHandle, [ref]$rectangle)) {
@@ -240,9 +298,17 @@ requires_openai_auth = false
     $nativeModel = $null
     foreach ($mode in @('GPT', 'DeepSeek', 'GPT')) {
         $started = [datetime]::UtcNow
-        $result = Invoke-MsixMutation $module $recovery @{
+        $arguments = @{
             Mode = $mode; DesktopAppId = $identity.Aumid; Launch = $true
             TasksStopped = $true; NonInteractive = $true; LaunchTimeoutSeconds = 90
+        }
+        if ($mode -ceq 'DeepSeek') {
+            $result = Invoke-HostedUnknownRetry $module $recovery $arguments $report
+            if ($report.ControlledUnknownRetry.InjectedActivationQueryMisses -ne 2 -or
+                $report.ControlledUnknownRetry.InjectedStateMisses -ne 2) { throw 'ControlledUnknownRetryNotExercised' }
+            $report.ControlledUnknownRetry.LaunchVerified = [bool]$result.LaunchVerified
+        } else {
+            $result = Invoke-MsixMutation $module $recovery $arguments
         }
         $step = Add-MsixStep $report "$mode real MSIX activation" $result
         $processes = @(Get-HostedProcessSnapshot $context $identity $started $report)
