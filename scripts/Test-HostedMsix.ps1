@@ -13,17 +13,49 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Test-CodexModeSwitcher-MSIX.ps1')
 
-function Get-HostedTestProcess($Context, $Identity, [datetime]$Started) {
-    foreach ($item in @(Get-CimInstance Win32_Process -Filter "SessionId=$($Context.SessionId)" |
-        Where-Object { $_.ExecutablePath -ieq $Identity.ExecutablePath })) {
-        $owner = Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid
-        if ($owner.ReturnValue -ne 0 -or $owner.Sid -cne $Context.UserSid -or
-            $item.SessionId -ne $Context.SessionId -or $null -eq $item.CreationDate -or
-            $item.CreationDate.ToUniversalTime() -lt $Started.ToUniversalTime().AddSeconds(-2)) {
-            throw 'OwnedTestProcessRequired'
+function Get-HostedProcessSnapshot($Context, $Identity, [datetime]$Started, $Report) {
+    # A child may exit between enumeration and GetOwnerSid. Retry the entire
+    # snapshot so no partially verified inventory reaches a window operation.
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        $verified = [Collections.Generic.List[object]]::new()
+        $failureCode = 'ProcessEnumerationUnavailable'
+        try {
+            $items = @(Get-CimInstance Win32_Process -Filter "SessionId=$($Context.SessionId)" `
+                -Property ProcessId,ExecutablePath,SessionId,CreationDate -OperationTimeoutSec 5 -ErrorAction Stop |
+                Where-Object { $_.ExecutablePath -ieq $Identity.ExecutablePath })
+            foreach ($item in $items) {
+                $failureCode = 'ProcessOwnerUnavailable'
+                $owner = Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid -OperationTimeoutSec 5 -ErrorAction Stop
+                if ($owner.ReturnValue -ne 0) { throw 'ProcessOwnerUnavailable' }
+                if ($owner.Sid -cne $Context.UserSid -or $item.SessionId -ne $Context.SessionId -or
+                    $null -eq $item.CreationDate -or
+                    $item.CreationDate.ToUniversalTime() -lt $Started.ToUniversalTime().AddSeconds(-2)) {
+                    Stop-MsixAcceptance 'OwnedTestProcessRequired'
+                }
+                $failureCode = 'ProcessSnapshotChanged'
+                $process = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
+                if ($null -eq $process) { continue }
+                if ($process.SessionId -ne $item.SessionId -or $process.Path -ine $item.ExecutablePath -or
+                    [Math]::Abs(($process.StartTime.ToUniversalTime() - $item.CreationDate.ToUniversalTime()).TotalMilliseconds) -gt 1) {
+                    Stop-MsixAcceptance 'OwnedTestProcessRequired'
+                }
+                $verified.Add([pscustomobject]@{
+                    Process = $process; ProcessId = $item.ProcessId; ExecutablePath = $item.ExecutablePath
+                    CreationDate = $item.CreationDate; SessionId = $item.SessionId; UserSid = $owner.Sid
+                })
+            }
+            return $verified.ToArray()
+        } catch {
+            foreach ($record in $verified) { $record.Process.Dispose() }
+            if ($_.Exception.Data['AcceptanceCode']) { throw }
+            $Report.ProcessSnapshotRetries.Add([ordered]@{
+                Attempt = $attempt; Code = $failureCode
+                ErrorType = $_.Exception.GetType().FullName
+                HResult = '0x{0:X8}' -f $_.Exception.HResult
+            })
+            if ($attempt -eq 5) { Stop-MsixAcceptance $failureCode }
+            Start-Sleep -Milliseconds 250
         }
-        $process = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
-        if ($null -ne $process) { $process }
     }
 }
 
@@ -71,7 +103,8 @@ namespace HostedMsix {
     try {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         do {
-            $processes = @(Get-HostedTestProcess $Context $Identity $Started)
+            $snapshot = @(Get-HostedProcessSnapshot $Context $Identity $Started $Report)
+            $processes = @($snapshot | ForEach-Object { $_.Process })
             $attempt.ProcessIds = @($processes.Id)
             $windows = @($processes | Where-Object { $_.MainWindowHandle -ne 0 })
             if (-not $processes.Count -or $windows.Count) { break }
@@ -111,7 +144,7 @@ namespace HostedMsix {
             } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
         }
         if ($attempt.QuitRequested) { Start-Sleep -Seconds 5 }
-        foreach ($process in @(Get-HostedTestProcess $Context $Identity $Started)) {
+        foreach ($process in @(Get-HostedProcessSnapshot $Context $Identity $Started $Report | ForEach-Object { $_.Process })) {
             if ($process.MainWindowHandle -ne 0) {
                 $attempt.CloseRequested = $process.CloseMainWindow() -or $attempt.CloseRequested
             }
@@ -125,6 +158,8 @@ namespace HostedMsix {
         $attempt.Finished = [DateTimeOffset]::UtcNow.ToString('o')
     }
 }
+
+if ($MyInvocation.InvocationName -eq '.') { return }
 
 $report = [ordered]@{
     SchemaVersion = 1
@@ -143,6 +178,7 @@ $report = [ordered]@{
     RealMsixRoundTripComplete = $false
     Steps = [Collections.Generic.List[object]]::new()
     NormalExitAttempts = [Collections.Generic.List[object]]::new()
+    ProcessSnapshotRetries = [Collections.Generic.List[object]]::new()
     Blockers = [Collections.Generic.List[string]]::new()
 }
 $module = $null
@@ -209,17 +245,12 @@ requires_openai_auth = false
             TasksStopped = $true; NonInteractive = $true; LaunchTimeoutSeconds = 90
         }
         $step = Add-MsixStep $report "$mode real MSIX activation" $result
-        $step.IndependentProcessVerified = Test-MsixProcessIsolation $context $identity $started
-        $processes = @(Get-CimInstance Win32_Process -Filter "SessionId=$($context.SessionId)" |
-            Where-Object { $_.ExecutablePath -ieq $identity.ExecutablePath })
+        $processes = @(Get-HostedProcessSnapshot $context $identity $started $report)
+        $step.IndependentProcessVerified = $processes.Count -gt 0
         $activation = [ordered]@{
             Mode = $mode
             Started = $started.ToString('o')
-            Processes = @($processes | ForEach-Object {
-                $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid
-                [ordered]@{ ProcessId = $_.ProcessId; ExecutablePath = $_.ExecutablePath
-                    CreationDate = $_.CreationDate; SessionId = $_.SessionId; UserSid = $owner.Sid }
-            })
+            Processes = @($processes | Select-Object ProcessId,ExecutablePath,CreationDate,SessionId,UserSid)
         }
         $report.Activations.Add($activation)
         $readback = Invoke-MsixCandidate $module @{ Mode = 'Diagnose'; DesktopAppId = $identity.Aumid }
@@ -259,7 +290,10 @@ requires_openai_auth = false
         try {
             Close-HostedTestDesktop $module $context $identity $started $report
             $report.RestoreStatus = Restore-MsixSelection $module $recovery $identity.Aumid
-        } catch { $report.Blockers.Add((Get-HostedFailureCode $_)) }
+        } catch {
+            $code = Get-HostedFailureCode $_
+            if (-not $report.Blockers.Contains($code)) { $report.Blockers.Add($code) }
+        }
     }
     if ($null -ne $server -and -not $server.HasExited) {
         # Only this synthetic HTTP helper is stopped. Desktop is never force-killed.

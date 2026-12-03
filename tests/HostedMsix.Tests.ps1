@@ -1,0 +1,80 @@
+BeforeAll {
+    . (Join-Path $PSScriptRoot '../scripts/Test-HostedMsix.ps1') -OutputDirectory $TestDrive
+}
+
+Describe 'Hosted MSIX process snapshot retries with synthetic inventory' {
+    BeforeEach {
+        $script:context = @{ SessionId = 2; UserSid = 'S-1-5-21-1-2-3-2002' }
+        $script:identity = @{ ExecutablePath = 'C:\synthetic\Desktop.exe' }
+        $script:started = [datetime]::UtcNow
+        $script:report = @{ ProcessSnapshotRetries = [Collections.Generic.List[object]]::new() }
+        $script:item = New-CimInstance -ClassName Win32_Process -ClientOnly -Property @{
+            ProcessId = [uint32]12345; SessionId = [uint32]2
+            ExecutablePath = 'C:\synthetic\Desktop.exe'; CreationDate = $script:started
+        }
+        $script:process = [pscustomobject]@{
+            Id = 12345; SessionId = 2; Path = 'C:\synthetic\Desktop.exe'; StartTime = $script:started
+        }
+        $script:process | Add-Member ScriptMethod Dispose {}
+        Mock Get-CimInstance { $script:item }
+        Mock Invoke-CimMethod { [pscustomobject]@{ ReturnValue = 0; Sid = $script:context.UserSid } }
+        Mock Get-Process { $script:process }
+        Mock Start-Sleep {}
+    }
+
+    It 'retries the complete snapshot after a process owner query races with exit' {
+        $script:ownerCalls = 0
+        Mock Invoke-CimMethod {
+            $script:ownerCalls++
+            if ($script:ownerCalls -eq 1) { throw 'SyntheticExitedProcess' }
+            [pscustomobject]@{ ReturnValue = 0; Sid = $script:context.UserSid }
+        }
+        $result = @(Get-HostedProcessSnapshot $context $identity $started $report)
+        $result.Count | Should -Be 1
+        $result[0].UserSid | Should -Be $context.UserSid
+        $report.ProcessSnapshotRetries.Count | Should -Be 1
+        $report.ProcessSnapshotRetries[0].Code | Should -Be 'ProcessOwnerUnavailable'
+        Should -Invoke Get-CimInstance -Times 2 -Exactly
+    }
+
+    It 'bounds persistent enumeration failures and returns a specific code' {
+        Mock Get-CimInstance { throw 'SyntheticEnumerationFailure' }
+        { Get-HostedProcessSnapshot $context $identity $started $report } |
+            Should -Throw '*ProcessEnumerationUnavailable*'
+        Should -Invoke Get-CimInstance -Times 5 -Exactly
+        Should -Invoke Get-Process -Times 0 -Exactly
+    }
+
+    It 'fails safely when owner access remains unavailable' {
+        Mock Invoke-CimMethod { [pscustomobject]@{ ReturnValue = 2; Sid = $null } }
+        { Get-HostedProcessSnapshot $context $identity $started $report } |
+            Should -Throw '*ProcessOwnerUnavailable*'
+        Should -Invoke Invoke-CimMethod -Times 5 -Exactly
+        Should -Invoke Get-Process -Times 0 -Exactly
+    }
+
+    It 'rejects the wrong owner without retrying or returning a process' {
+        Mock Invoke-CimMethod { [pscustomobject]@{ ReturnValue = 0; Sid = 'S-1-5-21-1-2-3-1001' } }
+        { Get-HostedProcessSnapshot $context $identity $started $report } |
+            Should -Throw '*OwnedTestProcessRequired*'
+        Should -Invoke Get-CimInstance -Times 1 -Exactly
+        Should -Invoke Get-Process -Times 0 -Exactly
+    }
+
+    It 'rejects PID reuse between CIM and native process inspection' {
+        $script:process.StartTime = $started.AddSeconds(1)
+        { Get-HostedProcessSnapshot $context $identity $started $report } |
+            Should -Throw '*OwnedTestProcessRequired*'
+    }
+
+    It 'omits a process that has exited before native process inspection' {
+        Mock Get-Process { $null }
+        @(Get-HostedProcessSnapshot $context $identity $started $report).Count | Should -Be 0
+    }
+
+    It 'does not trust a matching name with a different executable path' {
+        $script:item.ExecutablePath = 'C:\unrelated\Desktop.exe'
+        @(Get-HostedProcessSnapshot $context $identity $started $report).Count | Should -Be 0
+        Should -Invoke Invoke-CimMethod -Times 0 -Exactly
+    }
+}
