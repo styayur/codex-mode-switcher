@@ -30,7 +30,8 @@ try {
         } | ForEach-Object {
             [ordered]@{ Type = $_.Current.ControlType.ProgrammaticName; Name = $_.Current.Name }
         })
-        if ($controls.Count -ge 3) { break }
+        $content = @($controls | Where-Object { $_.Name -notin @('Minimize', 'Maximize', 'Restore', 'Close') })
+        if ($content.Count) { break }
         Start-Sleep -Seconds 2
     } while ($timer.Elapsed.TotalSeconds -lt 60)
     $report.Controls = $controls

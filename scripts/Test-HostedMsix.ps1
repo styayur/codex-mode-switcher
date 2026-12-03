@@ -159,7 +159,7 @@ namespace HostedMsix {
         do {
             $snapshot = @(Get-HostedProcessSnapshot $Context $Identity $Started $Report)
             $processes = @($snapshot | ForEach-Object { $_.Process })
-            $attempt.ProcessIds = @($processes.Id)
+            $attempt.ProcessIds = @($snapshot | ForEach-Object { $_.ProcessId })
             $windows = @($processes | Where-Object { $_.MainWindowHandle -ne 0 })
             if (-not $processes.Count -or $windows.Count) { break }
             Start-Sleep -Milliseconds 500
@@ -217,6 +217,31 @@ namespace HostedMsix {
     }
 }
 
+function Get-HostedManagedFileObservation($Module, $Recovery) {
+    & $Module {
+        param($Entries)
+        $context = Get-ModeContext
+        foreach ($entry in $Entries) {
+            $snapshot = Get-FileSnapshot $context.Files[$entry.role]
+            $observation = [ordered]@{
+                Role = $entry.role
+                ExpectedHash = $entry.after_hash
+                ActualHash = $snapshot.Hash
+                Matches = $snapshot.Hash -ceq $entry.after_hash
+            }
+            if ($entry.role -ceq 'config' -and $snapshot.Exists) {
+                # Only field names are retained. Config values and credential
+                # stores are never included in hosted diagnostic evidence.
+                $observation.Structure = @($snapshot.Text -split '\r?\n' | ForEach-Object {
+                    if ($_ -cmatch '^\s*(\[[a-zA-Z0-9_.-]+\])\s*$') { $Matches[1] }
+                    elseif ($_ -cmatch '^\s*([a-zA-Z0-9_.-]+)\s*=') { $Matches[1] }
+                })
+            }
+            $observation
+        }
+    } $Recovery.Data.Entries
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 $report = [ordered]@{
@@ -237,6 +262,7 @@ $report = [ordered]@{
     Steps = [Collections.Generic.List[object]]::new()
     NormalExitAttempts = [Collections.Generic.List[object]]::new()
     ProcessSnapshotRetries = [Collections.Generic.List[object]]::new()
+    ManagedFileObservations = [Collections.Generic.List[object]]::new()
     Blockers = [Collections.Generic.List[string]]::new()
 }
 $module = $null
@@ -336,6 +362,10 @@ requires_openai_auth = false
             throw 'RealActivationNotVerified'
         }
         Close-HostedTestDesktop $module $context $identity $started $report
+        $report.ManagedFileObservations.Add([ordered]@{
+            AfterMode = $mode
+            Files = @(Get-HostedManagedFileObservation $module $recovery)
+        })
     }
     $report.ConfigurationDurable = $true
     $report.CredentialsPresentAfter = Test-Path -LiteralPath $authPath
@@ -350,6 +380,12 @@ requires_openai_auth = false
     $report.HResult = '0x{0:X8}' -f $_.Exception.HResult
     $report.FailureLine = $_.InvocationInfo.ScriptLineNumber
     $report.Blockers.Add((Get-HostedFailureCode $_))
+    if ($null -ne $recovery) {
+        $report.ManagedFileObservations.Add([ordered]@{
+            AfterMode = 'Failure'
+            Files = @(Get-HostedManagedFileObservation $module $recovery)
+        })
+    }
     if ($report.EndToEnd -ceq 'InProgress') { $report.EndToEnd = 'Incomplete' }
 } finally {
     if ($null -ne $recovery -and $report.RestoreStatus -cne 'Restored') {

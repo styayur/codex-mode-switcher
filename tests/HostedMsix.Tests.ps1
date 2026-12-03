@@ -77,4 +77,18 @@ Describe 'Hosted MSIX process snapshot retries with synthetic inventory' {
         @(Get-HostedProcessSnapshot $context $identity $started $report).Count | Should -Be 0
         Should -Invoke Invoke-CimMethod -Times 0 -Exactly
     }
+
+    It 'records an already exited test Desktop without an empty-array property error' {
+        $script:report.NormalExitAttempts = [Collections.Generic.List[object]]::new()
+        Mock Get-HostedProcessSnapshot {}
+        $module = New-Module { function Wait-DesktopExit {} }
+        try {
+            Close-HostedTestDesktop $module $context $identity $started $report
+            $report.NormalExitAttempts.Count | Should -Be 1
+            $report.NormalExitAttempts[0].ProcessIds.Count | Should -Be 0
+            $report.NormalExitAttempts[0].ExitVerified | Should -BeTrue
+            $report.NormalExitAttempts[0].QuitRequested | Should -BeFalse
+            $report.NormalExitAttempts[0].FailureCode | Should -BeNullOrEmpty
+        } finally { Remove-Module $module }
+    }
 }
