@@ -46,7 +46,9 @@ controlled fault injection separately from the ordinary MSIX round trip.
 Owned-window control labels and screenshots record the application state after
 a bounded startup wait. Credential-entry fields and credential values are excluded.
 After normal exit, the disposable hosted fixture records application-added
-configuration by hash and key names. It compares all selected provider, model,
+configuration by hash and key names. The baseline comes from the switch plan
+before activation and must match the committed recovery receipt. App settings
+added during startup cannot replace that baseline. It compares all selected provider, model,
 auth and provider-table fields and both switcher state files before adopting the
 observed config hash into its private recovery receipt. Selection or state drift
 fails the run. The operator-driven script retains its strict concurrent-edit and
@@ -62,6 +64,10 @@ and restoration each have their own observations.
 Redirected console input is permitted for the noninteractive activation probe.
 The operator-driven provider round trip still requires an interactive console.
 The temporary workflow is evidence infrastructure and need not be merged.
+Its optional `source_ref` input accepts a full candidate commit ID. The workflow
+checks out that exact commit and records `SourceCommit` separately from
+`WorkflowCommit`, allowing the merged scripts to be exercised without adding
+the temporary workflow to the default branch.
 
 `scripts/Test-CodexModeSwitcher-MSIX.ps1` records the remaining Windows acceptance
 for issue #6. Run it with PowerShell 7.4+ from an authorized, idle test identity.

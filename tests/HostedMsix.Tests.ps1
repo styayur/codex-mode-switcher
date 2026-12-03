@@ -73,6 +73,43 @@ Describe 'Hosted fixture post-exit configuration observations' {
         Should -Invoke Assert-MsixClosed -Times 1 -Exactly
     }
 
+    It 'uses the planned commit when Desktop adds settings before the post-activation observation' {
+        $before = [IO.File]::ReadAllBytes($script:config)
+        $planned = Get-HostedConfigFingerprint $module 'GPT'
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($script:config)) |
+            Should -Be ([Convert]::ToBase64String($before))
+        & $module {
+            $context = Get-ModeContext
+            $plan = Get-SwitchPlan $context 'GPT'
+            foreach ($write in $plan.Writes) { Write-AtomicFile $write.Before.Path $write.Bytes }
+        }
+        @($recovery.Data.Entries | Where-Object role -EQ config)[0].after_hash = $planned.Hash
+        [IO.File]::AppendAllText($script:config, "`n[mcp_servers.synthetic]`ncommand = 'synthetic-only'`n")
+        $lateObservation = Get-HostedConfigFingerprint $module
+        $lateObservation.Hash | Should -Not -Be $planned.Hash
+        { Update-HostedFixtureReceipt $module $recovery $lateObservation 'Synthetic!App' } |
+            Should -Throw '*HostedBaselineMismatch*'
+        $observed = Update-HostedFixtureReceipt $module $recovery $planned 'Synthetic!App'
+        $observed.BeforeHash | Should -Be $planned.Hash
+        $observed.AfterHash | Should -Be $lateObservation.Hash
+        $observed.ManagedSelectionMatches | Should -BeTrue
+        $observed.SwitcherStateMatches | Should -BeTrue
+    }
+
+    It 'rejects provider authentication changes against the planned commit' {
+        $planned = Get-HostedConfigFingerprint $module 'GPT'
+        & $module {
+            $context = Get-ModeContext
+            $plan = Get-SwitchPlan $context 'GPT'
+            foreach ($write in $plan.Writes) { Write-AtomicFile $write.Before.Path $write.Bytes }
+        }
+        @($recovery.Data.Entries | Where-Object role -EQ config)[0].after_hash = $planned.Hash
+        [IO.File]::WriteAllText($script:config, "model_provider = 'openai'`nforced_login_method = 'api'`n")
+        { Update-HostedFixtureReceipt $module $recovery $planned 'Synthetic!App' } |
+            Should -Throw '*HostedSelectionChanged*'
+        @($recovery.Data.Entries | Where-Object role -EQ config)[0].after_hash | Should -Be $planned.Hash
+    }
+
     It 'rejects changes to the selected model without adopting the new hash' {
         [IO.File]::AppendAllText($script:config, "model = 'unexpected-model'`n")
         { Update-HostedFixtureReceipt $module $recovery $baseline 'Synthetic!App' } |
