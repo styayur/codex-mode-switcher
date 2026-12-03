@@ -7,11 +7,47 @@ Uses synthetic configuration and a loopback endpoint. No task is submitted and n
 credential store is read. Provider loading and complete acceptance remain unverified.
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OutputDirectory)
+param(
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [string]$SourceCommit = $env:GITHUB_SHA
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Test-CodexModeSwitcher-MSIX.ps1')
+
+function Initialize-HostedIdentityTrace($Module, $Report) {
+    & $Module {
+        param($Queries)
+        $script:HostedOriginalIdentity = ${function:Get-DesktopIdentity}
+        $script:HostedIdentityQueries = $Queries
+        Set-Item Function:script:Get-DesktopIdentity {
+            param([string]$DesktopPath, [string]$DesktopAppId)
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $identity = & $script:HostedOriginalIdentity $DesktopPath $DesktopAppId
+            $script:HostedIdentityQueries.Add([ordered]@{
+                ObservedAt = [DateTimeOffset]::UtcNow.ToString('o')
+                DurationMilliseconds = $timer.ElapsedMilliseconds
+                State = $identity.State
+                Reason = $identity.Reason
+                Reliable = $identity.Reliable
+                Kind = $identity.Kind
+                Aumid = $identity.Aumid
+                ExecutablePath = $identity.ExecutablePath
+                PackageFamily = $identity.PackageFamily
+                Version = $identity.Version
+            })
+            return $identity
+        }
+    } $Report.NativeIdentityQueries
+}
+
+function Restore-HostedIdentityQuery($Module) {
+    & $Module {
+        Set-Item Function:script:Get-DesktopIdentity $script:HostedOriginalIdentity
+        Remove-Variable HostedOriginalIdentity,HostedIdentityQueries -Scope Script
+    }
+}
 
 function Get-HostedProcessSnapshot($Context, $Identity, [datetime]$Started, $Report) {
     # A child may exit between enumeration and GetOwnerSid. Retry the entire
@@ -242,22 +278,36 @@ function Get-HostedManagedFileObservation($Module, $Recovery) {
     } $Recovery.Data.Entries
 }
 
-function Get-HostedConfigFingerprint($Module) {
+function Get-HostedConfigFingerprint($Module, [string]$Mode) {
     & $Module {
-        $snapshot = Get-FileSnapshot (Get-ModeContext).Files.config
-        Assert-ConfigShape $snapshot.Text
+        param([string]$PlannedMode)
+        $context = Get-ModeContext
+        $snapshot = Get-FileSnapshot $context.Files.config
+        $text = $snapshot.Text
+        $hash = $snapshot.Hash
+        if ($PlannedMode) {
+            # Capture the expected committed selection before Desktop can add
+            # settings. The recovery receipt later verifies this exact hash.
+            $plan = Get-SwitchPlan $context $PlannedMode
+            $write = @($plan.Writes | Where-Object { $_.Role -ceq 'config' })
+            if ($write.Count) {
+                $text = [Text.Encoding]::UTF8.GetString($write[0].Bytes)
+                $hash = $write[0].Hash
+            }
+        }
+        Assert-ConfigShape $text
         $selection = [ordered]@{}
-        foreach ($key in $SwitchKeys) { $selection[$key] = Get-RootValue $snapshot.Text $key }
+        foreach ($key in $SwitchKeys) { $selection[$key] = Get-RootValue $text $key }
         $provider = $selection.model_provider
         $selection.ProviderTable = if ($provider) {
-            @((Edit-ProviderTable $snapshot.Text $provider -Extract) -split '\r?\n' |
+            @((Edit-ProviderTable $text $provider -Extract) -split '\r?\n' |
                 ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') }) -join "`n"
         } else { '' }
         [pscustomobject]@{
-            Hash = $snapshot.Hash
+            Hash = $hash
             SelectionHash = Get-ByteHash ([Text.Encoding]::UTF8.GetBytes(($selection | ConvertTo-Json -Compress)))
         }
-    }
+    } $Mode
 }
 
 function Update-HostedFixtureReceipt {
@@ -297,7 +347,8 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 $report = [ordered]@{
     SchemaVersion = 1
     EvidenceType = 'HostedOfficialMsix'
-    SourceCommit = $env:GITHUB_SHA
+    SourceCommit = $SourceCommit
+    WorkflowCommit = $env:GITHUB_SHA
     RunId = $env:GITHUB_RUN_ID
     Started = [DateTimeOffset]::UtcNow.ToString('o')
     Result = 'Failed'
@@ -312,6 +363,7 @@ $report = [ordered]@{
     Steps = [Collections.Generic.List[object]]::new()
     NormalExitAttempts = [Collections.Generic.List[object]]::new()
     ProcessSnapshotRetries = [Collections.Generic.List[object]]::new()
+    NativeIdentityQueries = [Collections.Generic.List[object]]::new()
     ManagedFileObservations = [Collections.Generic.List[object]]::new()
     Blockers = [Collections.Generic.List[string]]::new()
 }
@@ -319,13 +371,15 @@ $module = $null
 $recovery = $null
 $identity = $null
 $server = $null
+$identityTraceInitialized = $false
 $started = [datetime]::UtcNow
 try {
     if (-not $IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
         throw 'DisposableHostedRunnerRequired'
     }
     $checkout = Split-Path $PSScriptRoot
-    if (([string](& git -C $checkout rev-parse HEAD)) -cne $env:GITHUB_SHA -or
+    if ($SourceCommit -cnotmatch '^[a-f0-9]{40}$' -or
+        ([string](& git -C $checkout rev-parse HEAD)) -cne $SourceCommit -or
         @(& git -C $checkout status --porcelain).Count) { throw 'CleanExactCommitRequired' }
     $context = Get-MsixAcceptanceContext
     $report.Context = $context | Select-Object MachineId,UserSid,SessionId,ProfileMatches,Interactive
@@ -337,6 +391,8 @@ try {
     if ($report.CredentialsPresentBefore -or (Test-Path -LiteralPath $configPath) -or
         (Test-Path -LiteralPath (Join-Path $context.DefaultHome 'mode-switcher'))) { throw 'FreshTestProfileRequired' }
     $module = Import-Module (Join-Path $checkout 'src/CodexMode.psm1') -Force -PassThru
+    Initialize-HostedIdentityTrace $module $report
+    $identityTraceInitialized = $true
     $diagnostic = Invoke-MsixCandidate $module @{ Mode = 'Diagnose' }
     [void](Add-MsixStep $report 'Initial preflight' $diagnostic)
     $identity = $diagnostic.Diagnostics.Desktop
@@ -373,6 +429,7 @@ requires_openai_auth = false
     $report.Activations = [Collections.Generic.List[object]]::new()
     $nativeModel = $null
     foreach ($mode in @('GPT', 'DeepSeek', 'GPT')) {
+        $configBaseline = Get-HostedConfigFingerprint $module $mode
         $started = [datetime]::UtcNow
         $arguments = @{
             Mode = $mode; DesktopAppId = $identity.Aumid; Launch = $true
@@ -411,7 +468,6 @@ requires_openai_auth = false
         if (-not $result.ActivationAccepted -or -not $result.LaunchVerified -or -not $step.IndependentProcessVerified) {
             throw 'RealActivationNotVerified'
         }
-        $configBaseline = Get-HostedConfigFingerprint $module
         Close-HostedTestDesktop $module $context $identity $started $report
         $report.ManagedFileObservations.Add([ordered]@{
             AfterMode = $mode
@@ -459,6 +515,7 @@ requires_openai_auth = false
     }
     $report.Finished = [DateTimeOffset]::UtcNow.ToString('o')
     $report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'native-msix.json') -Encoding utf8
+    if ($identityTraceInitialized) { Restore-HostedIdentityQuery $module }
     if ($null -ne $module) { Remove-Module $module }
 }
 $global:LASTEXITCODE = 0
