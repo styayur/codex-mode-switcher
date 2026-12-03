@@ -242,6 +242,56 @@ function Get-HostedManagedFileObservation($Module, $Recovery) {
     } $Recovery.Data.Entries
 }
 
+function Get-HostedConfigFingerprint($Module) {
+    & $Module {
+        $snapshot = Get-FileSnapshot (Get-ModeContext).Files.config
+        Assert-ConfigShape $snapshot.Text
+        $selection = [ordered]@{}
+        foreach ($key in $SwitchKeys) { $selection[$key] = Get-RootValue $snapshot.Text $key }
+        $provider = $selection.model_provider
+        $selection.ProviderTable = if ($provider) {
+            @((Edit-ProviderTable $snapshot.Text $provider -Extract) -split '\r?\n' |
+                ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') }) -join "`n"
+        } else { '' }
+        [pscustomobject]@{
+            Hash = $snapshot.Hash
+            SelectionHash = Get-ByteHash ([Text.Encoding]::UTF8.GetBytes(($selection | ConvertTo-Json -Compress)))
+        }
+    }
+}
+
+function Update-HostedFixtureReceipt {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'The hosted entry point authorizes synthetic fixture recovery and this helper enforces the disposable-runner gate.')]
+    [CmdletBinding()]
+    param($Module, $Recovery, $Baseline, [string]$AppId)
+    # A fresh app can add its own integration settings while running. Only the
+    # disposable hosted fixture adopts those bytes after normal exit. Selected
+    # provider/auth/model fields and the switcher's state must still match.
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+        Stop-MsixAcceptance 'DisposableHostedRunnerRequired'
+    }
+    if ($Recovery.Data.InFlight) { Stop-MsixAcceptance 'InterruptedMutationNeedsJournalReview' }
+    Assert-MsixClosed $Module $AppId
+    $entry = @($Recovery.Data.Entries | Where-Object { $_.role -ceq 'config' })[0]
+    if ($Baseline.Hash -cne $entry.after_hash) { Stop-MsixAcceptance 'HostedBaselineMismatch' }
+    foreach ($file in @(Get-HostedManagedFileObservation $Module $Recovery)) {
+        if ($file.Role -cne 'config' -and -not $file.Matches) { Stop-MsixAcceptance 'HostedStateChanged' }
+    }
+    $current = Get-HostedConfigFingerprint $Module
+    if ($current.SelectionHash -cne $Baseline.SelectionHash) { Stop-MsixAcceptance 'HostedSelectionChanged' }
+    $observation = [ordered]@{
+        EvidenceType = 'DisposableFixturePostExitObservation'
+        BeforeHash = $Baseline.Hash
+        AfterHash = $current.Hash
+        ConfigBytesChanged = $Baseline.Hash -cne $current.Hash
+        ManagedSelectionMatches = $true
+        SwitcherStateMatches = $true
+    }
+    $entry.after_hash = $current.Hash
+    Save-MsixReceipt $Module $Recovery.Directory $Recovery.Data
+    return $observation
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 $report = [ordered]@{
@@ -361,11 +411,13 @@ requires_openai_auth = false
         if (-not $result.ActivationAccepted -or -not $result.LaunchVerified -or -not $step.IndependentProcessVerified) {
             throw 'RealActivationNotVerified'
         }
+        $configBaseline = Get-HostedConfigFingerprint $module
         Close-HostedTestDesktop $module $context $identity $started $report
         $report.ManagedFileObservations.Add([ordered]@{
             AfterMode = $mode
             Files = @(Get-HostedManagedFileObservation $module $recovery)
         })
+        $activation.PostExitConfiguration = Update-HostedFixtureReceipt $module $recovery $configBaseline $identity.Aumid
     }
     $report.ConfigurationDurable = $true
     $report.CredentialsPresentAfter = Test-Path -LiteralPath $authPath
@@ -388,6 +440,9 @@ requires_openai_auth = false
     }
     if ($report.EndToEnd -ceq 'InProgress') { $report.EndToEnd = 'Incomplete' }
 } finally {
+    if ($null -ne (Get-Variable authPath -ErrorAction SilentlyContinue)) {
+        $report.CredentialsPresentAfter = Test-Path -LiteralPath $authPath
+    }
     if ($null -ne $recovery -and $report.RestoreStatus -cne 'Restored') {
         try {
             Close-HostedTestDesktop $module $context $identity $started $report

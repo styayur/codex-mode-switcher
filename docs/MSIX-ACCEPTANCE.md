@@ -1,5 +1,22 @@
 # Isolated MSIX acceptance
 
+## Existing issue and release criteria
+
+Issue #6 requires a real MSIX launch and provider-switching scenario. Its
+acceptance criteria also require separate configuration, activation, process
+identity and provider-verification results. The pre-existing
+[Desktop release checklist](DESKTOP-VALIDATION.md#required-manual-acceptance-before-release)
+requires a new task using the native model with ChatGPT authentication, a new
+task using the selected custom provider with valid protocol/credentials, and a
+return to GPT retaining the native selection.
+
+These criteria require evidence of actual new-task provider use. They do not
+specify a paid provider, a billing record, a benchmark, or a particular generated
+answer. Task execution details, provider usage records or direct routing evidence
+can establish the observation. A successful activation and a matching config
+alone leave that observation pending. The issue and release decision must retain
+that distinction when reviewing a hosted result.
+
 ## Disposable hosted Windows investigation
 
 The temporary `test/issue-6-hosted-msix-20261203` branch carries the
@@ -25,6 +42,12 @@ observations before resuming native identity queries. The report labels this
 controlled fault injection separately from the ordinary MSIX round trip.
 Owned-window control labels and screenshots record the application state after
 a bounded startup wait. Credential-entry fields and credential values are excluded.
+After normal exit, the disposable hosted fixture records application-added
+configuration by hash and key names. It compares all selected provider, model,
+auth and provider-table fields and both switcher state files before adopting the
+observed config hash into its private recovery receipt. Selection or state drift
+fails the run. The operator-driven script retains its strict concurrent-edit and
+restoration checks.
 The loopback helper records request shape
 without headers or bodies. No inference task is submitted.
 
@@ -132,8 +155,9 @@ a recent process matching the package executable, target session and target SID.
 Process creation and activation timestamps are compared in UTC. Each step retains
 the activation PID and sanitized provider/model diagnostic labels for review.
 
-For each selection, complete a new synthetic task. Confirm the expected
-provider/model using provider usage records or direct request-routing evidence.
+For each selection, start a new synthetic task. Confirm the expected
+provider/model and authentication using task execution details, provider usage
+records or direct request-routing evidence.
 Choose the corresponding `ProviderUsage` or `DirectRouting` evidence method at
 the prompt, then type the requested `VERIFIED` phrase. Finish that task and exit
 the target Desktop normally before continuing. The report records the method,

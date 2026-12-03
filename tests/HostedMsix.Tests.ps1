@@ -2,6 +2,68 @@ BeforeAll {
     . (Join-Path $PSScriptRoot '../scripts/Test-HostedMsix.ps1') -OutputDirectory $TestDrive
 }
 
+Describe 'Hosted fixture post-exit configuration observations' {
+    BeforeEach {
+        $script:originalHome = $env:CODEX_HOME
+        $script:originalActions = $env:GITHUB_ACTIONS
+        $script:originalRunner = $env:RUNNER_ENVIRONMENT
+        $env:CODEX_HOME = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $env:GITHUB_ACTIONS = 'true'
+        $env:RUNNER_ENVIRONMENT = 'github-hosted'
+        [void][IO.Directory]::CreateDirectory($env:CODEX_HOME)
+        $script:module = Import-Module (Join-Path $PSScriptRoot '../src/CodexMode.psm1') -PassThru -Force
+        $script:config = Join-Path $env:CODEX_HOME 'config.toml'
+        [IO.File]::WriteAllText($script:config, "model_provider = 'openai'`nforced_login_method = 'chatgpt'`n")
+        $context = @{
+            MachineId = 'a' * 64
+            UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            DefaultHome = $env:CODEX_HOME
+        }
+        $script:recovery = New-MsixReceipt $script:module $context
+        $script:baseline = Get-HostedConfigFingerprint $script:module
+        Mock Assert-MsixClosed {}
+    }
+
+    AfterEach {
+        Remove-Module $script:module
+        $env:CODEX_HOME = $script:originalHome
+        $env:GITHUB_ACTIONS = $script:originalActions
+        $env:RUNNER_ENVIRONMENT = $script:originalRunner
+    }
+
+    It 'records unrelated app settings after exit while preserving selected fields and state' {
+        [IO.File]::AppendAllText($script:config, "`n[mcp_servers.synthetic]`ncommand = 'synthetic-only'`n")
+        $observed = Update-HostedFixtureReceipt $module $recovery $baseline 'Synthetic!App'
+        $observed.ConfigBytesChanged | Should -BeTrue
+        $observed.ManagedSelectionMatches | Should -BeTrue
+        $observed.SwitcherStateMatches | Should -BeTrue
+        @($recovery.Data.Entries | Where-Object role -EQ config)[0].after_hash |
+            Should -Be (Get-HostedConfigFingerprint $module).Hash
+        [IO.File]::ReadAllText($script:config) | Should -Match 'synthetic-only'
+        Should -Invoke Assert-MsixClosed -Times 1 -Exactly
+    }
+
+    It 'rejects changes to the selected model without adopting the new hash' {
+        [IO.File]::AppendAllText($script:config, "model = 'unexpected-model'`n")
+        { Update-HostedFixtureReceipt $module $recovery $baseline 'Synthetic!App' } |
+            Should -Throw '*HostedSelectionChanged*'
+        @($recovery.Data.Entries | Where-Object role -EQ config)[0].after_hash | Should -Be $baseline.Hash
+    }
+
+    It 'rejects changes to switcher-owned state' {
+        [IO.File]::WriteAllText((Join-Path $env:CODEX_HOME 'mode-switcher/gpt-state.json'), '{}')
+        { Update-HostedFixtureReceipt $module $recovery $baseline 'Synthetic!App' } |
+            Should -Throw '*HostedStateChanged*'
+    }
+
+    It 'refuses receipt adoption outside a disposable hosted runner' {
+        $env:RUNNER_ENVIRONMENT = 'self-hosted'
+        { Update-HostedFixtureReceipt $module $recovery $baseline 'Synthetic!App' } |
+            Should -Throw '*DisposableHostedRunnerRequired*'
+        Should -Invoke Assert-MsixClosed -Times 0 -Exactly
+    }
+}
+
 Describe 'Hosted MSIX process snapshot retries with synthetic inventory' {
     BeforeEach {
         $script:context = @{ SessionId = 2; UserSid = 'S-1-5-21-1-2-3-2002' }

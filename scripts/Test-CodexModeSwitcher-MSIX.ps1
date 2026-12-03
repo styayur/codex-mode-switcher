@@ -344,7 +344,7 @@ function Invoke-MsixSelection($Module, $Context, $Recovery, $Report, $Identity, 
         ($readback.Diagnostics.Provider -notin @('openai', 'openai (default)') -or $readback.Diagnostics.LoginRule -cne 'chatgpt')) {
         Stop-MsixAcceptance 'NativeSelectionMismatch'
     }
-    Write-Host "In the isolated Desktop, complete a new synthetic task using the expected $Mode provider and model. Confirm successful provider use with provider-side usage or other direct routing evidence."
+    Write-Host "In the isolated Desktop, start a new synthetic task using the expected $Mode provider and model. Confirm the task used that provider, model and authentication through task execution details, provider usage or direct routing evidence."
     $method = Read-Host 'Enter the evidence method, ProviderUsage or DirectRouting'
     if ($method -cnotin @('ProviderUsage', 'DirectRouting')) { Stop-MsixAcceptance 'ProviderEvidenceMethodRequired' }
     if ((Read-Host "Type VERIFIED $Mode only after observing the request, provider and model") -cne "VERIFIED $Mode") {
