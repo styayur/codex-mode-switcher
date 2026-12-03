@@ -96,6 +96,11 @@ Personal-path/credential-pattern checks passed; ignored original material was no
 
 ## Required manual acceptance before release
 
+For issue #6, the [isolated MSIX acceptance script](MSIX-ACCEPTANCE.md) binds a
+separate test identity, records the GPT/custom/GPT observations and restores the
+test selection. Its read-only mode and regression tests leave live acceptance
+pending until the real target session completes the round trip.
+
 Perform these from a separate terminal after this engineering session is safely finished.
 Keep private backups local; publish only sanitized pass/fail observations.
 

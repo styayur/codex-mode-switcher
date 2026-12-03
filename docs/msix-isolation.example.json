@@ -1,0 +1,23 @@
+{
+  "SchemaVersion": 1,
+  "Protected": {
+    "MachineId": "REPLACE_WITH_SHA256_OF_PROTECTED_MACHINE_GUID",
+    "UserSid": "REPLACE_WITH_PROTECTED_USER_SID",
+    "SessionId": 1
+  },
+  "Target": {
+    "MachineId": "REPLACE_WITH_SHA256_OF_TEST_MACHINE_GUID",
+    "UserSid": "REPLACE_WITH_TEST_USER_SID",
+    "SessionId": 2
+  },
+  "Credentials": {
+    "TestIdentityAuthorized": false,
+    "GptLoginReady": false,
+    "CustomProviderReady": false,
+    "EnvironmentVariableNames": []
+  },
+  "Expected": {
+    "CustomProvider": "approved-provider",
+    "CustomModel": "approved-model"
+  }
+}
