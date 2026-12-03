@@ -13,6 +13,39 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Test-CodexModeSwitcher-MSIX.ps1')
 
+function Initialize-HostedIdentityTrace($Module, $Report) {
+    & $Module {
+        param($Queries)
+        $script:HostedOriginalIdentity = ${function:Get-DesktopIdentity}
+        $script:HostedIdentityQueries = $Queries
+        Set-Item Function:script:Get-DesktopIdentity {
+            param([string]$DesktopPath, [string]$DesktopAppId)
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $identity = & $script:HostedOriginalIdentity $DesktopPath $DesktopAppId
+            $script:HostedIdentityQueries.Add([ordered]@{
+                ObservedAt = [DateTimeOffset]::UtcNow.ToString('o')
+                DurationMilliseconds = $timer.ElapsedMilliseconds
+                State = $identity.State
+                Reason = $identity.Reason
+                Reliable = $identity.Reliable
+                Kind = $identity.Kind
+                Aumid = $identity.Aumid
+                ExecutablePath = $identity.ExecutablePath
+                PackageFamily = $identity.PackageFamily
+                Version = $identity.Version
+            })
+            return $identity
+        }
+    } $Report.NativeIdentityQueries
+}
+
+function Restore-HostedIdentityQuery($Module) {
+    & $Module {
+        Set-Item Function:script:Get-DesktopIdentity $script:HostedOriginalIdentity
+        Remove-Variable HostedOriginalIdentity,HostedIdentityQueries -Scope Script
+    }
+}
+
 function Get-HostedProcessSnapshot($Context, $Identity, [datetime]$Started, $Report) {
     # A child may exit between enumeration and GetOwnerSid. Retry the entire
     # snapshot so no partially verified inventory reaches a window operation.
@@ -312,6 +345,7 @@ $report = [ordered]@{
     Steps = [Collections.Generic.List[object]]::new()
     NormalExitAttempts = [Collections.Generic.List[object]]::new()
     ProcessSnapshotRetries = [Collections.Generic.List[object]]::new()
+    NativeIdentityQueries = [Collections.Generic.List[object]]::new()
     ManagedFileObservations = [Collections.Generic.List[object]]::new()
     Blockers = [Collections.Generic.List[string]]::new()
 }
@@ -319,6 +353,7 @@ $module = $null
 $recovery = $null
 $identity = $null
 $server = $null
+$identityTraceInitialized = $false
 $started = [datetime]::UtcNow
 try {
     if (-not $IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
@@ -337,6 +372,8 @@ try {
     if ($report.CredentialsPresentBefore -or (Test-Path -LiteralPath $configPath) -or
         (Test-Path -LiteralPath (Join-Path $context.DefaultHome 'mode-switcher'))) { throw 'FreshTestProfileRequired' }
     $module = Import-Module (Join-Path $checkout 'src/CodexMode.psm1') -Force -PassThru
+    Initialize-HostedIdentityTrace $module $report
+    $identityTraceInitialized = $true
     $diagnostic = Invoke-MsixCandidate $module @{ Mode = 'Diagnose' }
     [void](Add-MsixStep $report 'Initial preflight' $diagnostic)
     $identity = $diagnostic.Diagnostics.Desktop
@@ -459,6 +496,7 @@ requires_openai_auth = false
     }
     $report.Finished = [DateTimeOffset]::UtcNow.ToString('o')
     $report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'native-msix.json') -Encoding utf8
+    if ($identityTraceInitialized) { Restore-HostedIdentityQuery $module }
     if ($null -ne $module) { Remove-Module $module }
 }
 $global:LASTEXITCODE = 0

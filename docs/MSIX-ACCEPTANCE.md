@@ -37,6 +37,9 @@ Process snapshots retry enumeration and owner-query races up to five times.
 Each completed snapshot requires the exact path, SID, session and creation time,
 including a native-process recheck for PID reuse. Persistent failures retain
 `ProcessEnumerationUnavailable` or `ProcessOwnerUnavailable` in the report.
+Native installation identity queries retain their state, reason, registered
+package identity and duration so a pre-activation guard failure can be diagnosed.
+The observation wrapper returns the original native result and is restored on exit.
 The custom-provider activation additionally injects two failed metadata
 observations before resuming native identity queries. The report labels this
 controlled fault injection separately from the ordinary MSIX round trip.

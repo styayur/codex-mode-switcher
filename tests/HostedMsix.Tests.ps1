@@ -2,6 +2,36 @@ BeforeAll {
     . (Join-Path $PSScriptRoot '../scripts/Test-HostedMsix.ps1') -OutputDirectory $TestDrive
 }
 
+Describe 'Hosted native identity observations' {
+    It 'preserves the native result and restores the original query after tracing' {
+        $module = New-Module {
+            function Get-DesktopIdentity([string]$DesktopPath, [string]$DesktopAppId) {
+                [pscustomobject]@{
+                    State = 'Unknown'; Reason = 'InventoryIncomplete'; Reliable = $false
+                    Kind = $null; Aumid = $DesktopAppId; ExecutablePath = $DesktopPath
+                    PackageFamily = $null; Version = $null
+                }
+            }
+        }
+        $report = @{ NativeIdentityQueries = [Collections.Generic.List[object]]::new() }
+        $original = & $module { ${function:Get-DesktopIdentity}.ToString() }
+        try {
+            Initialize-HostedIdentityTrace $module $report
+            $result = & $module { Get-DesktopIdentity 'C:\synthetic\Desktop.exe' 'Synthetic!App' }
+            $result.State | Should -Be 'Unknown'
+            $result.Reliable | Should -BeFalse
+            $report.NativeIdentityQueries.Count | Should -Be 1
+            $report.NativeIdentityQueries[0].Reason | Should -Be 'InventoryIncomplete'
+            $report.NativeIdentityQueries[0].Aumid | Should -Be 'Synthetic!App'
+            $report.NativeIdentityQueries[0].ExecutablePath | Should -Be 'C:\synthetic\Desktop.exe'
+        } finally {
+            Restore-HostedIdentityQuery $module
+            (& $module { ${function:Get-DesktopIdentity}.ToString() }) | Should -Be $original
+            Remove-Module $module
+        }
+    }
+}
+
 Describe 'Hosted fixture post-exit configuration observations' {
     BeforeEach {
         $script:originalHome = $env:CODEX_HOME
