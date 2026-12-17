@@ -1,13 +1,9 @@
 # Codex Mode Switcher
 
-Switch Codex Desktop between GPT and one saved custom provider configuration, with preview, guarded transactions and conditional recovery.
-
-**Windows · PowerShell-native · CLI-first · Read-only-first · Reversible operations · Minimal dependencies**
+Switch between native GPT settings and one working custom provider in Codex Desktop on Windows. Start with `Diagnose` to inspect your configuration without changing it.
 
 [![CI](https://github.com/styayur/codex-mode-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/styayur/codex-mode-switcher/actions/workflows/ci.yml)
 [中文说明](docs/README.zh-CN.md) · [Releases](https://github.com/styayur/codex-mode-switcher/releases) · [Recovery](docs/TROUBLESHOOTING.md)
-
-For people who already have a working custom provider in Codex Desktop and want to stop editing `config.toml` by hand. The tool saves one provider and native GPT model/reasoning selections. Windows Terminal, Start Menu and notifications are optional integrations.
 
 **Live Desktop provider end-to-end behavior remains unverified.** Observing an application process does not prove that it loaded a provider. This is an independent community tool, unaffiliated with OpenAI or DeepSeek.
 
@@ -15,7 +11,7 @@ For people who already have a working custom provider in Codex Desktop and want 
 
 Use **Windows and PowerShell 7.4+**, as your normal user. No administrator access, Codex CLI or third-party runtime module is required.
 
-Download the complete `CodexModeSwitcher-<version>.zip` release archive, verify it against `SHA256SUMS.txt`, extract it and install:
+Download the complete [`CodexModeSwitcher-0.2.2.zip`](https://github.com/styayur/codex-mode-switcher/releases/tag/v0.2.2) release archive, verify it against `SHA256SUMS.txt`, extract it and install:
 
 ```powershell
 pwsh -NoProfile -File .\CodexModeSwitcher\install.ps1 -Action Install
