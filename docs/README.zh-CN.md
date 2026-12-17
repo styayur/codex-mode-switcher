@@ -1,8 +1,6 @@
 # Codex Mode Switcher 中文说明
 
-在 Codex Desktop 的 GPT 与一个已保存的自定义 Provider 配置之间切换，提供预览、事务备份和有条件恢复。Windows 原生集成按需启用。
-
-**PowerShell 原生 · CLI 优先 · 只读优先 · 可撤销操作 · 最少依赖**
+在 Windows 上切换 Codex Desktop 的原生 GPT 设置和一个已配置的自定义提供商。先运行 `Diagnose`，只读检查当前配置。
 
 [English README](../README.md) · [命令参考](USAGE.md) · [故障与恢复](TROUBLESHOOTING.md)
 
@@ -10,7 +8,7 @@
 
 ## 快速开始
 
-需要 Windows、PowerShell 7.4+，以普通用户运行，无需管理员权限或 Codex CLI。请下载完整的 `CodexModeSwitcher-<version>.zip` Release 压缩包，核对 `SHA256SUMS.txt`，解压后安装：
+需要 Windows、PowerShell 7.4+，以普通用户运行，无需管理员权限或 Codex CLI。请下载完整的 [`CodexModeSwitcher-0.2.2.zip`](https://github.com/styayur/codex-mode-switcher/releases/tag/v0.2.2) Release 压缩包，核对 `SHA256SUMS.txt`，解压后安装：
 
 ```powershell
 pwsh -NoProfile -File .\CodexModeSwitcher\install.ps1 -Action Install
